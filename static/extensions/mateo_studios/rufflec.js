@@ -12,10 +12,11 @@
       this.player = null;
       this.overlayAdded = false;
       this.ruffleLoaded = false;
+      this.rufflePromise = null;
       this.swfName = '';
       this.fileType = '';
       this.isPaused = false;
-      this.externalHandlers = {};
+      this.currentBlobUrl = null;
       this.loadRuffle();
 
       // Limpia el reproductor automáticamente cuando presionan el botón rojo de Stop
@@ -25,22 +26,34 @@
     }
 
     loadRuffle() {
-      if (window.RufflePlayer) {
-        this.ruffleLoaded = true;
-        return;
-      }
-      const base = 'https://penguinmod.com';
-      window.RufflePlayer ??= {};
-      window.RufflePlayer.config = {
-        publicPath: base,
-        allowScriptAccess: true
-      };
-      const script = document.createElement('script');
-      script.src = base + '/ruffle.js';
-      script.onload = () => {
-        this.ruffleLoaded = true;
-      };
-      document.head.appendChild(script);
+      if (this.rufflePromise) return this.rufflePromise;
+
+      this.rufflePromise = new Promise((resolve, reject) => {
+        if (window.RufflePlayer && typeof window.RufflePlayer.newest === 'function') {
+          this.ruffleLoaded = true;
+          resolve();
+          return;
+        }
+        const base = 'https://penguinmod.com';
+        window.RufflePlayer = window.RufflePlayer || {};
+        window.RufflePlayer.config = {
+          publicPath: base,
+          allowScriptAccess: true
+        };
+        const script = document.createElement('script');
+        script.src = base + '/ruffle.js';
+        script.onload = () => {
+          this.ruffleLoaded = true;
+          resolve();
+        };
+        script.onerror = (err) => {
+          console.error('Error cargando Ruffle desde PenguinMod:', err);
+          reject(err);
+        };
+        document.head.appendChild(script);
+      });
+
+      return this.rufflePromise;
     }
 
     getInfo() {
@@ -128,35 +141,54 @@
     }
 
     searchSWF() {
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = '.swf';
-      input.onchange = (e) => {
-        const file = e.target.files.item(0);
-        if (!file) return;
+      return new Promise((resolve) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.swf,application/x-shockwave-flash';
+        input.style.display = 'none';
+        document.body.appendChild(input);
 
-        if (!this.ruffleLoaded) {
-          console.warn('Ruffle is still loading, please try again in a second.');
-          return;
-        }
-
-        const reader = new FileReader();
-        reader.onload = (event) => {
-          this.startPlayer({ data: event.target.result }, file.name, '.swf');
+        const cleanup = () => {
+          if (input.parentNode) {
+            input.parentNode.removeChild(input);
+          }
         };
-        reader.readAsArrayBuffer(file);
-      };
-      input.click();
+
+        input.addEventListener('change', async (e) => {
+          const file = e.target.files && e.target.files[0];
+          cleanup();
+          if (!file) {
+            resolve();
+            return;
+          }
+
+          try {
+            await this.loadRuffle();
+            if (this.currentBlobUrl) {
+              URL.revokeObjectURL(this.currentBlobUrl);
+            }
+            this.currentBlobUrl = URL.createObjectURL(file);
+            await this.startPlayer(this.currentBlobUrl, file.name, '.swf');
+          } catch (err) {
+            console.error('Error al abrir el archivo SWF:', err);
+          }
+          resolve();
+        });
+
+        input.addEventListener('cancel', () => {
+          cleanup();
+          resolve();
+        });
+
+        input.click();
+      });
     }
 
-    loadSWF(args) {
+    async loadSWF(args) {
       const urlStr = String(args.URL || '').trim();
       if (!urlStr) return;
 
-      if (!this.ruffleLoaded) {
-        console.warn('Ruffle is still loading, please try again in a second.');
-        return;
-      }
+      await this.loadRuffle();
 
       let extractedName = '';
       try {
@@ -171,10 +203,10 @@
         extractedName = cleanUrl.split('/').pop() || urlStr;
       }
 
-      this.startPlayer(urlStr, extractedName, '.swf');
+      await this.startPlayer(urlStr, extractedName, '.swf');
     }
 
-    startPlayer(source, name = '', type = '.swf') {
+    async startPlayer(source, name = '', type = '.swf') {
       this.fileType = type;
       this.swfName = name;
       this.isPaused = false;
@@ -195,10 +227,9 @@
         ? { url: source, allowScriptAccess: true }
         : { ...source, allowScriptAccess: true };
 
-      this.player.load(loadOptions).then(() => {
-        this.isPaused = false;
-        Scratch.vm.runtime.startHats('mateostudiosruffle_whenSWFLoaded');
-      });
+      await this.player.load(loadOptions);
+      this.isPaused = false;
+      Scratch.vm.runtime.startHats('mateostudiosruffle_whenSWFLoaded');
     }
 
     pauseSWF() {
@@ -225,6 +256,10 @@
       this.swfName = '';
       this.fileType = '';
       this.isPaused = false;
+      if (this.currentBlobUrl) {
+        URL.revokeObjectURL(this.currentBlobUrl);
+        this.currentBlobUrl = null;
+      }
       if (this.player) {
         this.player.pause();
         if (this.overlayAdded) {
